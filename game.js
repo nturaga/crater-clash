@@ -926,8 +926,9 @@ function drawWorld(dt) {
     const tr = trails.get(p.id);
     if (tr && tr.length > 2) { ctx.strokeStyle = 'rgba(255,240,200,.35)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(tr[0], tr[1]); for (let k = 2; k < tr.length; k += 2) ctx.lineTo(tr[k], tr[k + 1]); ctx.stroke(); }
     const px = p.dx !== undefined ? p.dx : p.x, py = p.dy !== undefined ? p.dy : p.y;
-    ctx.fillStyle = p.c || (p.w && p.w.color) || '#fff'; ctx.beginPath(); ctx.arc(px, Math.max(TOP + 4, py), 3.5, 0, TAU); ctx.fill();
-    if (py < TOP) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(px - 5, TOP + 12); ctx.lineTo(px + 5, TOP + 12); ctx.lineTo(px, TOP + 4); ctx.fill(); }
+    ctx.fillStyle = p.c || (p.w && p.w.color) || '#fff'; ctx.beginPath(); ctx.arc(px, Math.max(TOP + 4, py), 3.5, 0, TAU); 
+    if (py < TOP) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(px - 5, TOP + 12); ctx.lineTo(px + 5, TOP + 12); ctx.lineTo(px, TOP + 4); ctx.fill(); ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('↑ ' + Math.round(TOP - py), px, TOP + 26); }
+
   }
   for (const b of S.booms) {
     const k = clamp(b.t / b.dur, 0, 1), rad = b.r * (b.nuke ? 0.4 + 0.8 * Math.sqrt(k) : 0.5 + 0.7 * Math.sqrt(k));
