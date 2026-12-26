@@ -104,7 +104,7 @@ export default {
       return new Response((await stats.fetch('https://stats/get')).body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
     }
     const m = url.pathname.match(/^\/room\/([A-Z0-9]{4,8})$/);
-    if (!m) return new Response('Crater Clash rooms are running.', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+    if (!m) return new Response('Crater Clash rooms are running. (hosts can be replaced)', { status: 200, headers: { 'Content-Type': 'text/plain' } });
     const origin = request.headers.get('Origin') || '';
     if (!ALLOWED_ORIGINS.includes(origin)) return new Response('Not allowed', { status: 403 });
     if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected a game connection', { status: 426 });
@@ -120,9 +120,18 @@ export class Room extends DurableObject {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
-  live(except) { return this.ctx.getWebSockets().filter(ws => ws !== except && ws.readyState === 1 && !this.ctx.getTags(ws).includes('gone')); }
+  live(except) { return this.ctx.getWebSockets().filter(ws => ws !== except && ws.readyState === 1 && !this.ctx.getTags(ws).includes('gone') && !this.retired(ws)); }
   players(except) { return this.live(except).filter(ws => !this.ctx.getTags(ws).includes('host')); }
-  host(except) { return this.ctx.getWebSockets('host').find(ws => ws !== except && ws.readyState === 1) || null; }
+  host(except) { return this.ctx.getWebSockets('host').find(ws => ws !== except && ws.readyState === 1 && !this.retired(ws)) || null; }
+  // A host whose phone locked or whose app was switched away can keep its socket open without sending anything.
+  // The players notice the silence, and one of them, who has the room key, takes over with a new key (next).
+  // The old socket is retired: it is told it was replaced, nothing it sends is passed on, and its closing
+  // doesn't tell the players the host left. With the key changed, the old host comes back as a player.
+  retired(ws) { try { const a = ws.deserializeAttachment(); return !!(a && a.retired); } catch (e) { return false; } }
+  retire(ws) {
+    try { ws.serializeAttachment({ retired: true }); } catch (e) { /* ignore */ }
+    try { ws.send('!replaced'); ws.close(4001, 'replaced'); } catch (e) { /* already gone */ }
+  }
   idOf(ws) { const t = this.ctx.getTags(ws).find(t => t.startsWith('p:')); return t ? t.slice(2) : ''; }
 
   refuse(server, why) {
@@ -136,14 +145,17 @@ export class Room extends DurableObject {
     if (url.hostname === 'stats') return this.stats(url.pathname, request);   // the match counter, only reachable from this Worker
     const wantHost = url.searchParams.get('host') === '1';
     const key = (url.searchParams.get('key') || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 32);
+    const next = (url.searchParams.get('next') || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 32);
     const [client, server] = Object.values(new WebSocketPair());
-    const host = this.host();
+    let host = this.host();
     if (wantHost) {
       const players = this.players();
       const saved = players.length ? await this.ctx.storage.get('key') : null;
+      if (host && players.length && next && key && saved === key && next !== key) { this.retire(host); host = null; }   // taking over from a silent host
       if (host || (players.length && saved && saved !== key)) this.refuse(server, 'taken');
       else {
-        if (!players.length || saved !== key) await this.ctx.storage.put('key', key);
+        const k = next || key;
+        if (!players.length || saved !== k) await this.ctx.storage.put('key', k);
         this.ctx.acceptWebSocket(server, ['host']);
         server.send('!ok');
         server.send('=' + players.map(p => this.idOf(p)).join(','));
@@ -185,7 +197,7 @@ export class Room extends DurableObject {
   async webSocketMessage(ws, msg) {
     if (typeof msg !== 'string' || msg.length > MAX_MESSAGE) return;
     const tags = this.ctx.getTags(ws);
-    if (tags.includes('gone')) return;
+    if (tags.includes('gone') || this.retired(ws)) return;
     const isHost = tags.includes('host');
     if (this.tooFast(ws, isHost)) return;
     if (isHost) {
@@ -208,7 +220,7 @@ export class Room extends DurableObject {
     this.counts.delete(ws);
     const tags = this.ctx.getTags(ws);
     try { ws.close(code >= 3000 && code < 5000 ? code : 1000, 'bye'); } catch (e) { /* already closed */ }
-    if (tags.includes('gone')) return;
+    if (tags.includes('gone') || this.retired(ws)) return;
     if (tags.includes('host')) {
       // keep the players: the host may be back in a moment
       for (const p of this.players(ws)) { try { p.send('!away'); } catch (e) { /* gone */ } }

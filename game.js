@@ -10,7 +10,7 @@ const STEP = 1 / 60, VS = 8.2, WINDK = 6, TR = 11;
 // match settings: each one can be a fixed choice or 'random' (rerolled every round)
 const OPTS = { wind: ['off', 'calm', 'normal', 'wild'], gravity: ['moon', 'normal', 'heavy'], hills: ['flat', 'rolling', 'mountains'], edges: ['open', 'bounce', 'wrap'] };
 const SET_LABEL = { wind: 'Wind', gravity: 'Gravity', hills: 'Hills', edges: 'Screen edges' };
-const WIND_MAX = { off: 0, calm: 4, normal: 12, wild: 24 }, WIND_STEP = { off: 0, calm: 1, normal: 4, wild: 8 };
+const WIND_MAX = { off: 0, calm: 4, normal: 12, wild: 24 };
 // Wind limit (from pull request #6): shells hang in the air about twice as long under moon gravity, so wind pushed them
 // several screens sideways there. Below normal gravity the wind's push is scaled down by (gravity / normal) squared, so a
 // shot drifts about as far on the moon as it does under normal gravity. Normal and heavy gravity are exactly as before.
@@ -193,6 +193,7 @@ INFO.sight = ['For the whole next round, a dotted line shows where every shot of
 INFO.rebound = ['A spring that switches on at the start of the next round. The first enemy shell that hits your tank directly bounces back the way it came, as your shell now. Rolling and tunnelling shells and Time Bombs are not bounced. The R by your tank shows it is ready.', 'Bounces back one direct hit'];
 const DEFLECT_R = 80;
 const AIM_HELP_PER_GAME = 2;   // dotted path for the first half of the shot, at most twice per player per game
+const TURN_TIME = 60;   // seconds a person has to take a turn in an online game
 const TIMER_BLAST = { id: 'timerBlast', name: 'Time Bomb', kind: 'blast', r: 60, dmg: 70, color: '#ffb02e' };
 // a hurt tank can't shoot as hard: top power equals its health, one to one (5 is the lowest power anyone can set)
 const maxPow = t => t ? S.sudden ? 100 : clamp(Math.ceil(t.hp), 5, 100) : 100;   // reach (which grows with power squared) follows health; from the health number shown, so every screen agrees
@@ -290,20 +291,20 @@ function onlineReady() {
   return false;
 }
 // One WebSocket to the room. The room answers "!ok", or "!taken" / "!none" / "!full" / "!closed".
-function connectRoom(code, asHost, key, h) {
+function connectRoom(code, asHost, key, h, next) {
   let ws = null, done = false, pinger = 0;
   const stop = () => { done = true; clearInterval(pinger); };
   const link = {
     send(str) { if (ws && ws.readyState === 1) ws.send(str); },
     close() { stop(); try { if (ws) ws.close(1000); } catch (e) { /* ignore */ } },
   };
-  try { ws = new WebSocket(ROOMS_URL.replace(/^http/, 'ws').replace(/\/+$/, '') + '/room/' + code + (asHost ? '?host=1&key=' + key : '')); }
+  try { ws = new WebSocket(ROOMS_URL.replace(/^http/, 'ws').replace(/\/+$/, '') + '/room/' + code + (asHost ? '?host=1&key=' + key + (next ? '&next=' + next : '') : '')); }
   catch (e) { setTimeout(() => h.lost(), 0); return link; }
   ws.onopen = () => { pinger = setInterval(() => link.send('ping'), 25000); };   // keeps quiet rooms from timing out
   ws.onmessage = e => {
     if (done) return;
     const m = String(e.data);
-    if (m === 'pong') return;
+    if (m === 'pong') { link.pongAt = performance.now(); return; }
     if (m === '!ok') { h.ok(); return; }
     if (m === '!away' || m === '!back') { h.msg(m); return; }
     if (m[0] === '!') { stop(); h.refused(m.slice(1)); return; }
@@ -388,8 +389,8 @@ function hostConnect(code, key, fresh, tries) {
     refused(why) {
       NET.link = null;
       if (fresh && why === 'taken' && tries < 4) { openHostRoom(tries + 1); return; }
-      if (fresh) { NET.status = 'Could not open a room. Local play still works.'; return; }
-      if (why === 'taken') {   // someone else kept the game going while we were away: carry on as a player in our own seat
+      if (fresh && why !== 'replaced') { NET.status = 'Could not open a room. Local play still works.'; return; }
+      if (why === 'taken' || why === 'replaced') {   // someone else kept the game going while we were away: carry on as a player in our own seat
         const mine = S.slots.findIndex(x => x.kind === 'human' && x.owner === 'local');
         NET.role = 'client'; NET.mySlot = mine; NET.conns = []; NET.players = {}; NET.status = 'Rejoining room ' + code + '...';
         clientConnect(code, false);
@@ -461,6 +462,12 @@ function dropConn(conn) {
   conn.slot = -1;
 }
 function hostMsg(slot, d) {
+  const me = S.slots[slot];
+  if (me && me.idle && ['back', 'aim', 'fire', 'help', 'steer', 'react'].includes(d.t)) {   // the away player is back: their turns are theirs again
+    me.idle = false; me.missed = 0;
+    const c = S.tanks[S.turn]; if (S.mode === 'play' && S.phase === 'aim' && c && c.i === slot) { S.bot = null; S.aimT = 0; }
+    addText(W / 2, TOP + 60, me.name + ' is back', '#ffffff', 2.5);
+  }
   const t = S.tanks[S.turn];
   const myTurn = S.mode === 'play' && S.phase === 'aim' && t && t.i === slot && t.alive;
   if ((d.t === 'aim' || d.t === 'fire') && myTurn) {
@@ -502,7 +509,8 @@ function clientConnect(code, fresh) {
       leaveOnline(why[r] || 'Could not join that room.');
     },
     msg(m) {
-      if (m === '!away') { NET.status = "The host's connection dropped. Waiting for them..."; clearTimeout(NET.awayT); NET.awayT = setTimeout(() => { if (NET.role === 'client') leaveOnline('The host left the room.'); }, 120000); planTakeover(); return; }
+      NET.quiet = 0;
+      if (m === '!away') { hostGone(); return; }
       if (m === '!back') { NET.status = 'Joined room ' + code; clearTimeout(NET.awayT); clearTimeout(NET.takeT); link.send(JSON.stringify({ t: 'hello', slot: NET.mySlot, name: myName })); return; }
       let d = null; try { d = JSON.parse(m); } catch (e) { return; }
       clientMsg(d);
@@ -581,14 +589,36 @@ function handOver() {   // the leaving host gives the game to the next person in
   try { next.send({ t: 'becomeHost', key: NET.hostKey, state: hostState() }); } catch (e) { return false; }
   return true;
 }
-function planTakeover() {   // the host vanished: the first player in seat order takes over, then the next, and so on
+function hostGone(silent) {
+  NET.status = "The host's connection dropped. Waiting for them..."; NET.quiet = 0;
+  clearTimeout(NET.awayT); NET.awayT = setTimeout(() => { if (NET.role === 'client') leaveOnline('The host left the room.'); }, 120000);
+  planTakeover(silent);
+}
+function planTakeover(silent) {   // the host vanished: the first player in seat order takes over, then the next, and so on
   clearTimeout(NET.takeT);
   const online = S.slots.map((x, i) => x.kind === 'human' && x.online ? i : -1).filter(i => i >= 0);
   const rank = online.indexOf(NET.mySlot); if (rank < 0 || !S.hk) return;
-  NET.takeT = setTimeout(() => { if (NET.role === 'client' && NET.status.indexOf('dropped') >= 0) takeOver(S.hk, JSON.parse(JSON.stringify({ ...S, surf: Array.from(S.surf) })), true); }, 12000 + rank * 10000);
+  // in the lobby the host is often sharing the invite in another app, so wait longer before taking the room
+  // (a host that went silent has already had that wait)
+  NET.takeT = setTimeout(() => { if (NET.role === 'client' && NET.status.indexOf('dropped') >= 0) takeOver(S.hk, JSON.parse(JSON.stringify({ ...S, surf: Array.from(S.surf) })), true); }, (S.mode === 'menu' && !silent ? 20000 : 4000) + rank * 5000);
+}
+// A host whose page stopped (phone locked, app switched, tab hidden or closed on a phone) can leave its connection
+// open, so the room never hears that it left. Players notice the silence instead: a host sends something at least
+// every 2 seconds. The count only runs while this page runs, so a player whose own phone slept doesn't blame the host,
+// and a ping to the relay tells "the host went quiet" apart from "my own connection died".
+function watchHost(dt) {
+  const link = NET.link;
+  if (NET.role !== 'client' || !link || !NET.hostConn || NET.status.indexOf('Joined') !== 0) { NET.quiet = 0; return; }
+  NET.quiet = (NET.quiet || 0) + Math.min(dt, 0.25);
+  const limit = S.mode === 'menu' ? 20 : 6, now = performance.now();
+  if (NET.quiet < limit - 3) { link.pingAt = 0; return; }
+  if (!link.pingAt || now - link.pingAt > 1000) { link.pingAt = now; link.send('ping'); }
+  if (NET.quiet < limit) return;
+  if (link.pongAt && now - link.pongAt < 2500) hostGone(true);   // the relay answers but the host doesn't
+  else if (NET.quiet > limit + 4) { link.close(); NET.link = null; NET.hostConn = null; NET.quiet = 0; retryOnline(true); }   // our own connection is dead: reconnect
 }
 function takeOver(key, st, fromSnap) {
-  const code = NET.code, mySlot = NET.mySlot;
+  const code = NET.code, mySlot = NET.mySlot, next = genKey();
   clearTimeout(NET.awayT); clearTimeout(NET.takeT);
   try { if (NET.link) NET.link.close(); } catch (e) { /* ignore */ }
   NET.link = null; NET.hostConn = null; NET.status = 'Taking over as host...';
@@ -596,18 +626,18 @@ function takeOver(key, st, fromSnap) {
   const go = () => {
     const link = connectRoom(code, true, key, {
       ok() {
-        NET.role = 'host'; NET.code = code; NET.hostKey = key; NET.players = {}; NET.conns = []; NET.awaySince = 0; NET.status = '';
+        NET.role = 'host'; NET.code = code; NET.hostKey = next; NET.players = {}; NET.conns = []; NET.awaySince = 0; NET.status = '';
         adoptState(st, mySlot); rememberRoom(code, mySlot); sfx.beep(700);
         NET.link = link; hostLinkHandlers(link);
       },
-      refused(why) {   // the old host is still leaving, or someone else took over first
+      refused(why) {   // the old host is still leaving, someone else took over first, or later someone replaced us
         NET.link = null;
-        if (why === 'taken' && ++tries < (fromSnap ? 2 : 12)) { setTimeout(go, 700); return; }
-        NET.role = 'client'; NET.status = 'Rejoining room ' + code + '...'; clientConnect(code, false);
+        if (why === 'taken' && NET.role !== 'host' && ++tries < (fromSnap ? 2 : 12)) { setTimeout(go, 700); return; }
+        NET.role = 'client'; NET.mySlot = mySlot; NET.conns = []; NET.players = {}; NET.status = 'Rejoining room ' + code + '...'; clientConnect(code, false);
       },
       msg(m) { if (NET.onHostMsg) NET.onHostMsg(m); },
-      lost() { NET.link = null; if (NET.role === 'host') retryOnline(); },
-    });
+      lost() { NET.link = null; if (NET.role === 'host' || NET.role === 'client') retryOnline(); },
+    }, next);
     NET.link = link;
   };
   go();
@@ -623,11 +653,11 @@ function send(msg) { if (NET.hostConn && NET.hostConn.open) NET.hostConn.send(ms
 
 function packState(withSurf) {
   return {
-    mode: S.mode, rounds: S.rounds, round: S.round, wind: S.wind, settings: S.settings, cur: S.cur, g: S.g, turn: S.turn, turnNo: S.turnNo, phase: S.phase,
-    slots: S.slots.map(s => ({ kind: s.kind, name: s.name, online: s.owner !== 'local' })),
+    mode: S.mode, rounds: S.rounds, round: S.round, wind: S.wind, settings: S.settings, cur: S.cur, g: S.g, turn: S.turn, turnNo: S.turnNo, phase: S.phase, aimT: Math.round((S.aimT || 0) * 10) / 10,
+    slots: S.slots.map(s => ({ kind: s.kind, name: s.name, online: s.owner !== 'local', idle: s.idle ? 1 : 0 })),
     tanks: S.tanks.map(t => ({ i: t.i, x: r1(t.x), y: r1(t.y), hp: Math.ceil(t.hp), ang: r1(t.ang), pow: r1(t.pow), wi: t.wi, alive: t.alive, shield: Math.ceil(t.shield), chute: t.chuteOpen, deflect: t.deflect || 0, plate: Math.ceil(t.plate || 0), coat: t.coat ? 1 : 0, rebound: t.rebound || 0, sight: t.sight ? 1 : 0, dflash: t.dflash > 0 ? 1 : 0 })),
     stock: S.stock.map(st => st && ({ cash: st.cash, ammo: st.ammo, shields: st.shields, chutes: st.chutes, deflects: st.deflects || 0, plates: st.plates || 0, coats: st.coats || 0, rebounds: st.rebounds || 0, sights: st.sights || 0, aimHelp: st.aimHelp || 0, wins: st.wins, kills: st.kills, earn: st.earn })),
-    helpTurn: S.helpTurn, botLevel: S.botLevel, hk: NET.role === 'host' ? NET.hostKey : undefined, sudden: !!S.sudden, oorLeft: S.oorLeft || 0, roundDraw: !!S.roundDraw, trade: S.trade, tradeNote: S.tradeNote,
+    helpTurn: S.helpTurn, botLevel: S.botLevel, windTurns: S.windTurns, hk: NET.role === 'host' ? NET.hostKey : undefined, sudden: !!S.sudden, oorLeft: S.oorLeft || 0, roundDraw: !!S.roundDraw, trade: S.trade, tradeNote: S.tradeNote,
     proj: S.proj.map(p => p.w.kind === 'guided' ? { id: p.id, x: r1(p.x), y: r1(p.y), vx: r1(p.vx), vy: r1(p.vy), c: p.w.color, k: p.w.kind, f: Math.round(p.fuel * 10) / 10, o: p.owner ? p.owner.i : -1 } : { id: p.id, x: r1(p.x), y: r1(p.y), vx: r1(p.vx), vy: r1(p.vy), c: p.w.color, k: p.w.kind }),
     booms: S.booms.map(b => ({ id: b.id, x: r1(b.x), y: r1(b.y), r: b.r, t: r1(b.t * 10) / 10, dur: b.dur, nuke: b.nuke, color: b.color, kill: b.kill, ring: b.ring, swirl: b.swirl, quake: b.quake })),
     flames: S.flames.map(f => ({ id: f.id, x0: f.x0 | 0, x1: f.x1 | 0, t: r1(f.t) })),
@@ -645,7 +675,7 @@ function packState(withSurf) {
 }
 function applySnap(s) {
   if (!s || typeof s !== 'object') return;
-  for (const k of ['settings', 'cur', 'g', 'mode', 'rounds', 'round', 'wind', 'turn', 'turnNo', 'phase', 'slots', 'tanks', 'stock', 'proj', 'booms', 'flames', 'clouds', 'marks', 'timers', 'bolts', 'slow', 'callout', 'texts', 'reacts', 'shopPending', 'roundWinner', 'matchWinner', 'flash', 'terrV', 'helpTurn', 'botLevel', 'hk', 'sudden', 'oorLeft', 'roundDraw', 'trade', 'tradeNote']) if (k in s) S[k] = s[k];
+  for (const k of ['settings', 'cur', 'g', 'mode', 'rounds', 'round', 'wind', 'turn', 'turnNo', 'phase', 'slots', 'tanks', 'stock', 'proj', 'booms', 'flames', 'clouds', 'marks', 'timers', 'bolts', 'slow', 'callout', 'texts', 'reacts', 'shopPending', 'roundWinner', 'matchWinner', 'flash', 'terrV', 'helpTurn', 'botLevel', 'windTurns', 'hk', 'sudden', 'oorLeft', 'roundDraw', 'trade', 'tradeNote', 'aimT']) if (k in s) S[k] = s[k];
   if (Array.isArray(s.surf) && s.surf.length === W) S.surf = Float32Array.from(s.surf);
   NET.lastSnapAt = performance.now();
 }
@@ -742,7 +772,7 @@ function startRound() {
   S.tanks.sort((a, b) => a.i - b.i);
   S.terrV++;
   S.proj = []; S.booms = []; S.flames = []; S.clouds = []; S.marks = []; S.timers = []; S.bolts = []; S.pops = []; S.texts = []; S.slow = 1;
-  S.wind = Math.round(rand(-1, 1) * WIND_MAX[S.cur.wind]);
+  S.wind = Math.round(rand(-1, 1) * WIND_MAX[S.cur.wind]); S.windTurns = {};
   S.turn = S.round % S.tanks.length; S.turnNo++; S.phase = 'aim'; S.bot = null; S.waitT = 0;
   S.roundWinner = -1; S.mode = 'play'; S.quiet = 0; S.sudden = false; S.roundTurns = 0; S.hpSum = -1; S.oorLeft = 0; S.roundDraw = false;
   const by = TOP + (S.tanks.length > 6 ? 80 : 60);   // below the health strip (two rows past 6 players)
@@ -820,11 +850,20 @@ function nextTurn() {
   if (S.roundTurns >= 90) { S.timeUp = true; endRound(); return; }
   if (S.marks.length || S.timers.length) { dropStrikes(); return; }   // marked spots and time bombs go off before the next player aims
   for (const c of S.clouds) if (c.turns > 0) { c.turns--; c.rainT = 2.2; }
+  const ended = S.tanks[S.turn], wt = S.windTurns || (S.windTurns = {});
+  if (ended) wt[ended.i] = (wt[ended.i] || 0) + 1;   // a skipped turn counts too
   let k = S.turn;
   for (let n = 0; n < S.tanks.length; n++) { k = (k + 1) % S.tanks.length; if (S.tanks[k].alive) break; }
   S.turn = k; S.turnNo++; S.phase = 'aim'; S.bot = null; S.waitT = 0;
-  const wm = WIND_MAX[S.cur.wind], ws = WIND_STEP[S.cur.wind];
-  S.wind = clamp(Math.round(S.wind + rand(-ws, ws)), -wm, wm);
+  if (WIND_MAX[S.cur.wind] && S.tanks.every(t => !t.alive || (wt[t.i] || 0) >= 2)) changeWind();
+}
+// The wind (or a calm spell with none) holds until every tank still standing has had two turns in it,
+// then changes by a clear amount within the wind setting's limit, with a notice on screen.
+function changeWind() {
+  const wm = WIND_MAX[S.cur.wind], gap = Math.max(1, Math.round(wm / 3)), was = S.wind;
+  let w = was; for (let n = 0; n < 30 && Math.abs(w - was) < gap; n++) w = Math.round(rand(-1, 1) * wm);
+  S.wind = w; S.windTurns = {};
+  addText(W / 2, TOP + 84, w === 0 ? 'The wind dies down' : was === 0 ? 'The wind picks up: ' + Math.abs(w) + (w > 0 ? ' to the right' : ' to the left') : 'The wind changes: ' + Math.abs(w) + (w > 0 ? ' to the right' : ' to the left'), '#8fe9ff', 3);
 }
 function dropStrikes() {
   S.shotId = (S.shotId || 0) + 1;
@@ -866,7 +905,7 @@ function goShop() {
   if (S.mode !== 'roundEnd') return;
   refillKit();
   S.shopPending = [];
-  for (const t of S.tanks) { const s = S.slots[t.i]; if (s.kind === 'bot') botShop(t.i); else if (s.kind === 'human') S.shopPending.push(t.i); }
+  for (const t of S.tanks) { const s = S.slots[t.i]; if (s.kind === 'bot') botShop(t.i); else if (s.kind === 'human' && !s.idle) S.shopPending.push(t.i); }   // an away player doesn't hold up the shop
   for (const i of activeSlots()) if (!S.tanks.some(t => t.i === i) && S.slots[i].kind === 'human') S.shopPending.push(i);
   S.mode = 'shop';
   if (!S.shopPending.length) nextRound();
@@ -1092,6 +1131,7 @@ function hitTank(p, t, y) {
 }
 function fire(t) {
   if (S.mode !== 'play' || S.phase !== 'aim' || S.tanks[S.turn] !== t || !t.alive) return;
+  if (S.slots[t.i]) S.slots[t.i].missed = 0;
   const st = S.stock[t.i];
   if (!hasAmmo(st.ammo[t.wi])) t.wi = 0;
   if (st.ammo[t.wi] > 0) st.ammo[t.wi]--;
@@ -1376,7 +1416,7 @@ function update(dt) {
   if (S.mode !== 'play' || (paused && NET.role === 'local')) return;
 
   const cur = S.tanks[S.turn];
-  if (S.phase === 'aim' && cur && cur.alive && S.slots[cur.i].kind === 'bot') {
+  if (S.phase === 'aim' && cur && cur.alive && (S.slots[cur.i].kind === 'bot' || S.slots[cur.i].idle)) {   // an away player's turns are played by a bot
     if (!S.bot) S.bot = planBot(cur);
     const b = S.bot; b.t += dt;
     const k = clamp(b.t / 1.0, 0, 1);
@@ -1384,6 +1424,24 @@ function update(dt) {
     if (b.t > 1.35) fire(cur);
   }
   if (S.phase === 'aim' && (!cur || !cur.alive)) nextTurn();
+  // Turn timer for online games (from pull request #9): every person's turn has a minute (TURN_TIME), kept by the host and shown to
+  // everyone. Out of time, the turn is skipped. After 2 skipped turns in a row, a bot plays that tank's turns until the
+  // player taps I'm back (or any control), so someone who just put the phone down never loses the tank for good.
+  // The clock stops while the host's own connection is down, and only runs while a turn is being aimed (not in the shop
+  // or while a shot is in the air). Games on one device have no timer.
+  if (S.aimTurn !== S.turnNo) { S.aimTurn = S.turnNo; S.aimT = 0; }
+  if (S.phase !== 'aim') S.aimT = 0;
+  else if (NET.role === 'host' && NET.link && cur && cur.alive && S.slots[cur.i].kind === 'human' && !S.slots[cur.i].idle && S.slots[cur.i].owner !== 'away') {
+    S.aimT = (S.aimT || 0) + dt;
+    if (S.aimT >= TURN_TIME) {
+      const sl = S.slots[cur.i]; sl.missed = (sl.missed || 0) + 1; S.aimT = 0;
+      const remote = sl.owner !== 'local';
+      if (remote && sl.missed >= 2) { sl.idle = true; addText(W / 2, TOP + 60, sl.name + " is away: a bot plays for them until they tap I'm back", '#cccccc', 3.5); }
+      else addText(W / 2, TOP + 60, 'Out of time: ' + sl.name + "'s turn is skipped", '#cccccc', 3);
+      nextTurn();
+    }
+  }
+
   for (const p of S.proj) if (!p.dead) stepProj(p, dt);
   S.proj = S.proj.filter(p => !p.dead);
   for (const f of S.flames) {
@@ -1421,7 +1479,7 @@ const aim = { turnNo: -1, ang: 60, pow: 55, wi: 0, sendT: 0, dirty: false };
 let shopSel = 0, held = null, dragging = false, isTouch = false;
 
 function isMine(slot) { return NET.role === 'client' ? slot === NET.mySlot : S.slots[slot] && S.slots[slot].kind === 'human' && S.slots[slot].owner === 'local'; }
-function myTurnTank() { const t = S.tanks[S.turn]; return S.mode === 'play' && S.phase === 'aim' && t && t.alive && isMine(t.i) && !(paused && NET.role === 'local') ? t : null; }
+function myTurnTank() { const t = S.tanks[S.turn]; return S.mode === 'play' && S.phase === 'aim' && t && t.alive && isMine(t.i) && !(S.slots[t.i] && S.slots[t.i].idle) && !(paused && NET.role === 'local') ? t : null; }
 function myShopSlot() { if (S.mode !== 'shop') return -1; if (NET.role === 'client') return S.shopPending.includes(NET.mySlot) ? NET.mySlot : -1; const s = S.shopPending.find(i => isMine(i)); return s === undefined ? -1 : s; }
 function myStock(slot) { return S.stock[slot] || { ammo: WEAPONS.map(w => w.start), cash: 0, shields: 0, chutes: 0, deflects: 0 }; }
 function cycleWeapon(dir) {
@@ -1433,7 +1491,7 @@ function cycleWeapon(dir) {
 function pushAim(t) { if (NET.role === 'client') { aim.dirty = true; } else { t.ang = aim.ang; t.pow = aim.pow; t.wi = aim.wi; } }
 // A guest's shot goes through the host, so a tap shows as pressed ("Firing...") straight away, until the shot shows.
 // It clears by itself if the shot never comes (the host turned it down, or the connection dropped), so it can't stick.
-let fireWait = 0;
+let fireWait = 0, tickLeft = -1;
 function firing() {
   if (fireWait && (NET.role !== 'client' || !NET.link || !myTurnTank() || performance.now() - fireWait > 1500)) fireWait = 0;
   return fireWait > 0;
@@ -2103,7 +2161,14 @@ function drawHUD() {
     const nw = ctx.measureText(s.name + "'s turn").width;
     ctx.font = '12px sans-serif'; ctx.fillStyle = '#a99d90';
     const online = s.online || (s.owner && s.owner !== 'local');
-    if (tx + nw + 100 < W / 2 - 40) ctx.fillText(s.kind === 'bot' ? 'bot is aiming' : isMine(cur.i) ? (NET.role === 'local' ? '' : 'your turn') : online ? 'playing online' : '', tx + 8 + nw, 27);
+    const timed = NET.role !== 'local' && s.kind === 'human' && !s.idle && S.phase === 'aim' && S.mode === 'play', left = Math.max(0, Math.ceil(TURN_TIME - (S.aimT || 0)));
+    const sub = s.kind === 'bot' ? 'bot is aiming' : s.idle ? 'away, a bot plays' : isMine(cur.i) ? (NET.role === 'local' ? '' : 'your turn') : online ? 'playing online' : '';
+    if (timed) { ctx.fillStyle = left <= 10 ? '#ff6b5c' : '#a99d90'; ctx.font = (left <= 10 ? 'bold ' : '') + '12px sans-serif'; }
+    if (tx + nw + 100 < W / 2 - 40) ctx.fillText(sub + (timed ? (sub ? ' \u00b7 ' : '') + left + ' s' : ''), tx + 8 + nw, 27);
+    if (timed && left <= 10) {   // the last 10 seconds: a big countdown everyone can see
+      ctx.save(); ctx.textAlign = 'center'; ctx.font = '900 40px Impact, "Arial Black", sans-serif'; ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillText(left, W / 2 + 2, TOP + 152); ctx.fillStyle = '#ff6b5c'; ctx.fillText(left, W / 2, TOP + 150); ctx.restore();
+      if (isMine(cur.i) && left !== tickLeft) { tickLeft = left; sfx.beep(left <= 3 ? 990 : 660); }
+    }
   }
   // everyone's health, always visible
   if (S.tanks.length) {
@@ -2685,6 +2750,12 @@ function reactUI() {
   }
 }
 function drawExtras() {
+  const me = NET.role === 'client' && S.slots[NET.mySlot];
+  if (me && me.idle && (S.mode === 'play' || S.mode === 'shop') && !paused) {   // this player was skipped twice: one big button brings their turns back
+    ctx.fillStyle = 'rgba(0,0,0,.6)'; rr(W / 2 - 200, 200, 400, 150, 14); ctx.fill();
+    ctx.textAlign = 'center'; ctx.font = 'bold 16px sans-serif'; ctx.fillStyle = '#f3ece2'; ctx.fillText('Your turns were skipped, so a bot is playing for you.', W / 2, 232);
+    button(W / 2 - 130, 252, 260, 72, "I'm back", () => send({ t: 'back' }), 'primary');
+  }
   // full screen helps on phones; iPhones don't allow it for web pages, so the button only shows where it works
   if (S.mode === 'menu' && !showSettings && document.fullscreenElement) button(W - 150, 8, 142, 32, 'Exit full screen', exitFullscreen, '');
   else if (isTouch && S.mode === 'menu' && !showSettings && !document.fullscreenElement && !standalone()) button(W - 130, 8, 122, 32, 'Full screen', enterFullscreen, '');   // shown even where the browser can't, so the tap explains what to do
@@ -2855,6 +2926,7 @@ function frame(now) {
   if (S.slow < 0.6 && !slowSeen) { slowSeen = true; sfx.whistle(); } else if (S.slow > 0.9) slowSeen = false;
   while (acc >= STEP) { localInput(STEP); update(STEP); acc -= STEP; }
   broadcast(dt);
+  watchHost(dt);
   fxScan(dt);
   draw(dt);
   clipWatch();
@@ -2865,6 +2937,6 @@ requestAnimationFrame(frame);
 
 // small hook for automated tests
 window.CC = { S, NET, get mode() { return S.mode; }, trail: id => trails.get(id), fsNote: () => fsNote, start: startMatch, goShop, shopDone, buy, fire,
-  step: n => { for (let i = 0; i < n; i++) { localInput(STEP); update(STEP); } broadcast(1); fxScan(STEP); draw(STEP); },
+  step: n => { for (let i = 0; i < n; i++) { localInput(STEP); update(STEP); } broadcast(1); watchHost(n * STEP); fxScan(STEP); draw(STEP); },
   hostRoom, joinRoom, leaveOnline, startOnline, callout: () => S.callout, simLand, damageArea, fireAt: t => fire(t), cart: () => cart.items, cartLess, cartRemove, setName: n => { myName = cleanName(n); if (nameBox) nameBox.value = myName; }, info: () => infoFor, maxPow, weapon: k => WEAPONS[k], slow: () => S.slow, setBots: n => { botCount = n; }, screen: v => { if (v) menuScreen = v; return menuScreen; }, doFire, doHelp, predictPath, BOT_SKILL, botPlan: (t, level) => { const o = S.botLevel; S.botLevel = level; try { return planBot(t); } finally { S.botLevel = o; } }, doBuy, doDone, aim, layout: () => ({ ...LAY }), buttons: () => uiButtons.slice(), firing: () => firing(), outOfRange: () => allOutOfRange(S.tanks.filter(t => t.alive)) };
 })();
