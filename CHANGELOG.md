@@ -4,6 +4,7 @@ All notable changes to Crater Clash are listed here, newest first. Versions foll
 
 ## Unreleased
 
+- **Hurt tanks keep at least 40 power** (from adamaraju10's pull request #7): top power still equals health, but never drops below 40, so a badly hurt tank can still reach someone. Sudden death is still full power for everyone.
 - **Host handover works when the host's game goes quiet:** a host whose phone locks, who switches apps or who loses the network could keep the connection open without sending anything, so the room never heard they had left and the game froze. Now the other players notice the silence after about 6 seconds and the next one takes over at about 10 seconds; a host who closes the game is replaced in about 4 seconds (was 12). A player whose own phone slept or lost the network reconnects instead of taking over. The rooms Worker lets a player with the room key replace a host that went quiet, with a new key, so the old host comes back as a player in their seat.
 - **Steadier wind:** the wind (or a calm spell) now holds until every tank still standing has had two turns in it, then changes by a clear amount (at least a third of the setting's top strength), with a notice on screen. It used to shift a little every turn.
 - **Out of range:** when no tank can reach any other, everyone gets one last turn, then the round is a draw and the $150 win bonus is split between the tanks still standing.
