@@ -196,7 +196,7 @@ const AIM_HELP_PER_GAME = 2;   // dotted path for the first half of the shot, at
 const TURN_TIME = 60;   // seconds a person has to take a turn in an online game
 const TIMER_BLAST = { id: 'timerBlast', name: 'Time Bomb', kind: 'blast', r: 60, dmg: 70, color: '#ffb02e' };
 // a hurt tank can't shoot as hard: top power equals its health, one to one (5 is the lowest power anyone can set)
-const maxPow = t => t ? S.sudden ? 100 : clamp(Math.ceil(t.hp), 5, 100) : 100;   // reach (which grows with power squared) follows health; from the health number shown, so every screen agrees
+const maxPow = t => t ? S.sudden ? 100 : clamp(Math.ceil(t.hp), 40, 100) : 100;   // reach (which grows with power squared) follows health; from the health number shown, so every screen agrees
 const SHOP = WEAPONS.slice(1).map((w, k) => ({ type: 'w', wi: k + 1, id: w.id, name: w.name, price: w.price, desc: w.desc }))
   .concat(ITEMS.map(it => ({ type: 'i', id: it.id, name: it.name, price: it.price, desc: it.desc })));
 const hasAmmo = n => n < 0 || n > 0;
